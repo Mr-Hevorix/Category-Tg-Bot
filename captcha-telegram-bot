@@ -1,0 +1,835 @@
+import json
+import random
+import string
+import asyncio
+import time
+import re
+from datetime import datetime, timedelta
+from io import BytesIO
+from collections import defaultdict
+
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command, CommandObject
+from aiogram.types import Message, ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton, ChatMemberUpdated
+from aiogram.enums import ChatMemberStatus, ChatType
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+BOT_TOKEN = "bot tokeningizni yozasiz"
+ADMIN_ID = 1234557889 #admin akk id sini yozasiz
+CAPTCHA_TIME_LIMIT = 60
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+REQUESTED_USERS_FILE = "requested_users.json"
+APPROVED_USERS_FILE = "approved_users.json"
+SPAMM_USERS_FILE = "spamm_users.json"
+ADMINS_FILE = "admins.json"
+CHANNELS_FILE = "channels.json"
+GROUPS_FILE = "groups.json"
+WARNINGS_FILE = "warnings.json"
+
+class UserState:
+    def __init__(self):
+        self.captcha_states = {} 
+        self.attempts = defaultdict(int)
+        self.captcha_start_time = {}
+        self.active_captchas = set()
+        self.user_warnings = defaultdict(int)
+        self.last_message_time = {}
+        self.message_counts = defaultdict(int)
+
+user_states = UserState()
+
+class DataStorage:
+    def __init__(self):
+        self.requested_users = self.load_json(REQUESTED_USERS_FILE)
+        self.approved_users = self.load_json(APPROVED_USERS_FILE)
+        self.spamm_users = self.load_json(SPAMM_USERS_FILE)
+        self.admins = self.load_json(ADMINS_FILE)
+        self.channels = self.load_json(CHANNELS_FILE)
+        self.groups = self.load_json(GROUPS_FILE)
+        self.warnings = self.load_json(WARNINGS_FILE)
+        self.join_requests = []
+        
+        if "admins" not in self.admins:
+            self.admins["admins"] = [ADMIN_ID]
+            self.save_json(ADMINS_FILE, self.admins)
+    
+    def load_json(self, filename):
+        try:
+            with open(filename, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except FileNotFoundError:
+            if "admins" in filename:
+                return {"admins": [ADMIN_ID]}
+            elif "channels" in filename:
+                return {"channels": []}
+            elif "groups" in filename:
+                return {"groups": []}
+            elif "warnings" in filename:
+                return {"warnings": {}}
+            elif "spamm" in filename:
+                return {"spam_attempts": []}
+            return {"users": []}
+    
+    def save_json(self, filename, data):
+        try:
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=4, ensure_ascii=False)
+        except:
+            pass
+    
+    def is_admin(self, user_id):
+        return user_id in self.admins.get("admins", [])
+    
+    def add_admin(self, user_id):
+        if user_id not in self.admins.get("admins", []):
+            self.admins.setdefault("admins", []).append(user_id)
+            self.save_json(ADMINS_FILE, self.admins)
+            return True
+        return False
+    
+    def remove_admin(self, user_id):
+        if user_id in self.admins.get("admins", []):
+            self.admins["admins"].remove(user_id)
+            self.save_json(ADMINS_FILE, self.admins)
+            return True
+        return False
+    
+    def add_channel(self, channel_id):
+        if channel_id not in self.channels.get("channels", []):
+            self.channels.setdefault("channels", []).append(channel_id)
+            self.save_json(CHANNELS_FILE, self.channels)
+            return True
+        return False
+    
+    def remove_channel(self, channel_id):
+        if channel_id in self.channels.get("channels", []):
+            self.channels["channels"].remove(channel_id)
+            self.save_json(CHANNELS_FILE, self.channels)
+            return True
+        return False
+    
+    def add_group(self, group_id):
+        if group_id not in self.groups.get("groups", []):
+            self.groups.setdefault("groups", []).append(group_id)
+            self.save_json(GROUPS_FILE, self.groups)
+            return True
+        return False
+    
+    def remove_group(self, group_id):
+        if group_id in self.groups.get("groups", []):
+            self.groups["groups"].remove(group_id)
+            self.save_json(GROUPS_FILE, self.groups)
+            return True
+        return False
+    
+    def add_requested_user(self, user_id, chat_id, username=""):
+        user_data = {
+            "id": user_id,
+            "username": username,
+            "chat_id": chat_id,
+            "request_time": datetime.now().isoformat(),
+            "status": "pending"
+        }
+        
+        users_list = self.requested_users.get("users", [])
+        if not any(u.get("id") == user_id and u.get("chat_id") == chat_id for u in users_list):
+            users_list.append(user_data)
+            self.requested_users["users"] = users_list
+            self.save_json(REQUESTED_USERS_FILE, self.requested_users)
+            
+            self.join_requests.append({
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "username": username,
+                "timestamp": time.time()
+            })
+            
+            if self.check_spam_attack():
+                self.handle_spam_attack()
+    
+    def check_spam_attack(self):
+        try:
+            current_time = time.time()
+            recent_requests = [
+                req for req in self.join_requests
+                if current_time - req["timestamp"] < 60
+            ]
+            return len(recent_requests) >= 10
+        except:
+            return False
+    
+    def handle_spam_attack(self):
+        try:
+            current_time = time.time()
+            recent_requests = [
+                req for req in self.join_requests
+                if current_time - req["timestamp"] < 60
+            ]
+            
+            spam_data = {
+                "timestamp": datetime.now().isoformat(),
+                "requests_count": len(recent_requests),
+                "users": recent_requests
+            }
+            
+            self.spamm_users.setdefault("spam_attempts", []).append(spam_data)
+            self.save_json(SPAMM_USERS_FILE, self.spamm_users)
+        except:
+            pass
+    
+    def add_approved_user(self, user_id, chat_id, captcha_code):
+        user_data = {
+            "id": user_id,
+            "chat_id": chat_id,
+            "approve_time": datetime.now().isoformat(),
+            "captcha_code": captcha_code,
+            "status": "approved"
+        }
+        
+        users_list = self.approved_users.get("users", [])
+        if not any(u.get("id") == user_id and u.get("chat_id") == chat_id for u in users_list):
+            users_list.append(user_data)
+            self.approved_users["users"] = users_list
+            self.save_json(APPROVED_USERS_FILE, self.approved_users)
+    
+    def add_warning(self, user_id, chat_id, reason):
+        key = f"{user_id}_{chat_id}"
+        if key not in self.warnings.get("warnings", {}):
+            self.warnings.setdefault("warnings", {})[key] = []
+        
+        warning_data = {
+            "reason": reason,
+            "time": datetime.now().isoformat(),
+            "count": len(self.warnings["warnings"][key]) + 1
+        }
+        
+        self.warnings["warnings"][key].append(warning_data)
+        self.save_json(WARNINGS_FILE, self.warnings)
+        
+        return len(self.warnings["warnings"][key])
+    
+    def get_warnings(self, user_id, chat_id):
+        key = f"{user_id}_{chat_id}"
+        return len(self.warnings.get("warnings", {}).get(key, []))
+
+data_storage = DataStorage()
+
+def create_advanced_captcha_image(text):
+    try:
+        width, height = 400, 150
+        image = Image.new('RGB', (width, height), color=(240, 240, 240))
+        draw = ImageDraw.Draw(image)
+        
+        try:
+            font = ImageFont.truetype("arial.ttf", 48)
+        except:
+            font = ImageFont.load_default()
+        
+        background_noise = Image.new('RGB', (width, height), color=(240, 240, 240))
+        draw_noise = ImageDraw.Draw(background_noise)
+        
+        for _ in range(1500):
+            x = random.randint(0, width)
+            y = random.randint(0, height)
+            size = random.randint(1, 3)
+            color = (random.randint(100, 200), random.randint(100, 200), random.randint(100, 200))
+            draw_noise.ellipse([x, y, x + size, y + size], fill=color)
+        
+        image = Image.blend(image, background_noise, alpha=0.3)
+        draw = ImageDraw.Draw(image)
+        
+        for _ in range(8):
+            x1 = random.randint(0, width)
+            y1 = random.randint(0, height)
+            x2 = random.randint(0, width)
+            y2 = random.randint(0, height)
+            color = (random.randint(50, 150), random.randint(50, 150), random.randint(50, 150))
+            draw.line([(x1, y1), (x2, y2)], fill=color, width=2)
+        
+        char_spacing = 45
+        start_x = 50
+        
+        for i, char in enumerate(text):
+            char_image = Image.new('RGBA', (60, 80), (255, 255, 255, 0))
+            char_draw = ImageDraw.Draw(char_image)
+            
+            color = (random.randint(0, 100), random.randint(0, 100), random.randint(0, 200))
+            
+            char_draw.text((10, 10), char, font=font, fill=color)
+            
+            angle = random.randint(-20, 20)
+            char_image = char_image.rotate(angle, expand=1, fillcolor=(255, 255, 255, 0))
+            
+            x_offset = start_x + i * char_spacing + random.randint(-5, 5)
+            y_offset = 30 + random.randint(-10, 10)
+            
+            image.paste(char_image, (x_offset, y_offset), char_image)
+        
+        for _ in range(300):
+            x = random.randint(0, width)
+            y = random.randint(0, height)
+            color = (random.randint(0, 255), random.randint(0, 255), random.randint(0, 255))
+            draw.point((x, y), fill=color)
+        
+        image = image.filter(ImageFilter.GaussianBlur(radius=0.8))
+        
+        img_byte_arr = BytesIO()
+        image.save(img_byte_arr, format='PNG')
+        img_byte_arr.seek(0)
+        
+        return img_byte_arr
+    except:
+        img_byte_arr = BytesIO()
+        image = Image.new('RGB', (400, 150), color=(255, 255, 255))
+        draw = ImageDraw.Draw(image)
+        draw.text((50, 50), text, fill=(0, 0, 0), font=ImageFont.load_default())
+        image.save(img_byte_arr, format='PNG')
+        img_byte_arr.seek(0)
+        return img_byte_arr
+
+async def check_captcha_timeout(user_id, chat_id):
+    await asyncio.sleep(CAPTCHA_TIME_LIMIT)
+    
+    if (user_id, chat_id) in user_states.captcha_states and user_id in user_states.active_captchas:
+        try:
+            await bot.decline_chat_join_request(
+                chat_id=chat_id,
+                user_id=user_id
+            )
+            
+            await bot.send_message(
+                user_id,
+                f"⏰ Vaqt tugadi! CAPTCHA ni {CAPTCHA_TIME_LIMIT} soniya ichida yecha olmadingiz. So'rovingiz rad etildi."
+            )
+            
+            if (user_id, chat_id) in user_states.captcha_states:
+                del user_states.captcha_states[(user_id, chat_id)]
+            if user_id in user_states.attempts:
+                user_states.attempts[user_id] = 0
+            user_states.active_captchas.discard(user_id)
+            
+            for user in data_storage.requested_users.get("users", []):
+                if user.get("id") == user_id and user.get("chat_id") == chat_id:
+                    user["status"] = "timeout"
+                    user["reject_time"] = datetime.now().isoformat()
+                    break
+            data_storage.save_json(REQUESTED_USERS_FILE, data_storage.requested_users)
+            
+        except:
+            pass
+
+def is_advertisement(text):
+    if not text:
+        return False
+    
+    ad_keywords = [
+        'sotaman', 'sotiladi', 'narxi', 'aloqa', 'telefon', 
+        'reklama', 'kanal', 'gruppa', 'obuna', 'sotib olaman',
+        'https://', 'http://', 't.me/', '@', 'shop', 'do\'kon',
+        'arzon', 'skidka', 'aksiya', 'chegirma', 'buyurtma'
+    ]
+    
+    text_lower = text.lower()
+    for keyword in ad_keywords:
+        if keyword in text_lower:
+            return True
+    
+    return False
+
+def is_forwarded_from_other_channel(message):
+    if message.forward_from_chat:
+        chat_id = message.forward_from_chat.id
+        return chat_id not in data_storage.channels.get("channels", []) and chat_id not in data_storage.groups.get("groups", [])
+    return False
+
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    if data_storage.is_admin(message.from_user.id):
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📊 Statistika", callback_data="stats")],
+            [InlineKeyboardButton(text="👥 Adminlar", callback_data="list_admins")],
+            [InlineKeyboardButton(text="📢 Kanallar", callback_data="list_channels")],
+            [InlineKeyboardButton(text="👥 Gruppalar", callback_data="list_groups")],
+            [InlineKeyboardButton(text="📥 Fayllarni yuklash", callback_data="download_files")],
+            [InlineKeyboardButton(text="🧹 Tozalash", callback_data="clear_stats")]
+        ])
+        await message.answer("👑 Admin panelga xush kelibsiz!", reply_markup=keyboard)
+    else:
+        await message.answer("Men faqat kanal va gruppa so'rovlari bilan ishlayman.")
+
+@dp.message(Command("add_admin"))
+async def add_admin_cmd(message: Message, command: CommandObject):
+    if not data_storage.is_admin(message.from_user.id):
+        await message.answer("❌ Sizda admin huquqi yo'q!")
+        return
+    
+    if not command.args:
+        await message.answer("❌ Foydalanish: /add_admin <user_id>")
+        return
+    
+    try:
+        user_id = int(command.args.strip())
+        if data_storage.add_admin(user_id):
+            await message.answer(f"✅ Yangi admin qo'shildi: {user_id}")
+        else:
+            await message.answer(f"ℹ️ {user_id} allaqachon admin!")
+    except ValueError:
+        await message.answer("❌ User ID raqam bo'lishi kerak!")
+
+@dp.message(Command("remove_admin"))
+async def remove_admin_cmd(message: Message, command: CommandObject):
+    if not data_storage.is_admin(message.from_user.id):
+        await message.answer("❌ Sizda admin huquqi yo'q!")
+        return
+    
+    if not command.args:
+        await message.answer("❌ Foydalanish: /remove_admin <user_id>")
+        return
+    
+    try:
+        user_id = int(command.args.strip())
+        if user_id == ADMIN_ID:
+            await message.answer("❌ Asosiy adminni o'chirib bo'lmaydi!")
+            return
+        
+        if data_storage.remove_admin(user_id):
+            await message.answer(f"✅ Admin o'chirildi: {user_id}")
+        else:
+            await message.answer(f"ℹ️ {user_id} admin emas!")
+    except ValueError:
+        await message.answer("❌ User ID raqam bo'lishi kerak!")
+
+@dp.message(Command("add_channel"))
+async def add_channel_cmd(message: Message, command: CommandObject):
+    if not data_storage.is_admin(message.from_user.id):
+        await message.answer("❌ Sizda admin huquqi yo'q!")
+        return
+    
+    if not command.args:
+        await message.answer("❌ Foydalanish: /add_channel <channel_id>\nMasalan: /add_channel -1001234567890")
+        return
+    
+    try:
+        channel_id = int(command.args.strip())
+        if data_storage.add_channel(channel_id):
+            await message.answer(f"✅ Yangi kanal qo'shildi: {channel_id}")
+        else:
+            await message.answer(f"ℹ️ {channel_id} allaqachon qo'shilgan!")
+    except ValueError:
+        await message.answer("❌ Channel ID raqam bo'lishi kerak!")
+
+@dp.message(Command("add_group"))
+async def add_group_cmd(message: Message, command: CommandObject):
+    if not data_storage.is_admin(message.from_user.id):
+        await message.answer("❌ Sizda admin huquqi yo'q!")
+        return
+    
+    if not command.args:
+        await message.answer("❌ Foydalanish: /add_group <group_id>\nMasalan: /add_group -1001234567890")
+        return
+    
+    try:
+        group_id = int(command.args.strip())
+        if data_storage.add_group(group_id):
+            await message.answer(f"✅ Yangi gruppa qo'shildi: {group_id}")
+        else:
+            await message.answer(f"ℹ️ {group_id} allaqachon qo'shilgan!")
+    except ValueError:
+        await message.answer("❌ Group ID raqam bo'lishi kerak!")
+
+@dp.message(Command("remove_channel"))
+async def remove_channel_cmd(message: Message, command: CommandObject):
+    if not data_storage.is_admin(message.from_user.id):
+        await message.answer("❌ Sizda admin huquqi yo'q!")
+        return
+    
+    if not command.args:
+        await message.answer("❌ Foydalanish: /remove_channel <channel_id>")
+        return
+    
+    try:
+        channel_id = int(command.args.strip())
+        if data_storage.remove_channel(channel_id):
+            await message.answer(f"✅ Kanal o'chirildi: {channel_id}")
+        else:
+            await message.answer(f"ℹ️ {channel_id} kanal ro'yxatida yo'q!")
+    except ValueError:
+        await message.answer("❌ Channel ID raqam bo'lishi kerak!")
+
+@dp.message(Command("remove_group"))
+async def remove_group_cmd(message: Message, command: CommandObject):
+    if not data_storage.is_admin(message.from_user.id):
+        await message.answer("❌ Sizda admin huquqi yo'q!")
+        return
+    
+    if not command.args:
+        await message.answer("❌ Foydalanish: /remove_group <group_id>")
+        return
+    
+    try:
+        group_id = int(command.args.strip())
+        if data_storage.remove_group(group_id):
+            await message.answer(f"✅ Gruppa o'chirildi: {group_id}")
+        else:
+            await message.answer(f"ℹ️ {group_id} gruppa ro'yxatida yo'q!")
+    except ValueError:
+        await message.answer("❌ Group ID raqam bo'lishi kerak!")
+
+@dp.message(Command("test"))
+async def test_captcha(message: Message):
+    """Test uchun CAPTCHA yuborish"""
+    if data_storage.is_admin(message.from_user.id):
+        captcha_code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+        user_states.captcha_states[(message.from_user.id, -1003457942813)] = captcha_code
+        user_states.attempts[message.from_user.id] = 0
+        user_states.captcha_start_time[message.from_user.id] = time.time()
+        user_states.active_captchas.add(message.from_user.id)
+        
+        captcha_image = create_advanced_captcha_image(captcha_code)
+        
+        await message.answer_photo(
+            types.BufferedInputFile(captcha_image.getvalue(), filename="test_captcha.png"),
+            caption=f"🔐 Test CAPTCHA:\n\nRasmda ko'rsatilgan kodni yozing:\n\n⏳ Vaqt chegarasi: {CAPTCHA_TIME_LIMIT} soniya\n❗ Faqat harflar va raqamlar"
+        )
+
+@dp.message()
+async def handle_user_message(message: Message):
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    
+    if data_storage.is_admin(user_id):
+        # Admin xabarlarini qayta ishlash
+        if message.text and message.text.startswith('/'):
+            return  # Commandlar uchun alohida handler bor
+        return
+    
+    # Agar foydalanuvchi shaxsiy suhbatda bo'lsa (chat_id musbat)
+    if chat_id > 0:
+        # Barcha aktiv CAPTCHA lar uchun tekshirish
+        found_captcha = False
+        target_chat_id = None
+        
+        for (uid, cid), captcha_code in list(user_states.captcha_states.items()):
+            if uid == user_id:
+                found_captcha = True
+                target_chat_id = cid
+                break
+        
+        if not found_captcha:
+            await message.answer("Sizda faol CAPTCHA testi yo'q. Avval kanal yoki gruppaga so'rov yuboring.")
+            return
+        
+        # Vaqtni tekshirish
+        current_time = time.time()
+        start_time = user_states.captcha_start_time.get(user_id, current_time)
+        time_left = CAPTCHA_TIME_LIMIT - (current_time - start_time)
+        
+        if time_left <= 0:
+            await message.answer("⏰ Vaqt tugadi! CAPTCHA ni yecha olmadingiz.")
+            
+            if (user_id, target_chat_id) in user_states.captcha_states:
+                del user_states.captcha_states[(user_id, target_chat_id)]
+            if user_id in user_states.attempts:
+                user_states.attempts[user_id] = 0
+            user_states.active_captchas.discard(user_id)
+            return
+        
+        # CAPTCHA ni tekshirish
+        correct_code = user_states.captcha_states.get((user_id, target_chat_id))
+        if not correct_code:
+            await message.answer("CAPTCHA kodini topa olmadim. Qayta urinib ko'ring.")
+            return
+        
+        user_input = message.text.strip().upper().replace(" ", "")
+        
+        if user_input == correct_code:
+            # Muvaffaqiyatli CAPTCHA
+            try:
+                await bot.approve_chat_join_request(
+                    chat_id=target_chat_id,
+                    user_id=user_id
+                )
+                
+                data_storage.add_approved_user(user_id, target_chat_id, correct_code)
+                
+                await message.answer(f"✅ Tabriklaymiz! Siz {int(time_left)} soniya vaqt qoldirib qo'shildingiz.")
+                
+                # Holatlarni tozalash
+                if (user_id, target_chat_id) in user_states.captcha_states:
+                    del user_states.captcha_states[(user_id, target_chat_id)]
+                if user_id in user_states.attempts:
+                    user_states.attempts[user_id] = 0
+                user_states.active_captchas.discard(user_id)
+                
+                # Ma'lumotlarni yangilash
+                for user in data_storage.requested_users.get("users", []):
+                    if user.get("id") == user_id and user.get("chat_id") == target_chat_id:
+                        user["status"] = "approved"
+                        user["approve_time"] = datetime.now().isoformat()
+                        break
+                data_storage.save_json(REQUESTED_USERS_FILE, data_storage.requested_users)
+                
+            except Exception as e:
+                print(f"Approve error: {e}")
+                await message.answer("❌ Xatolik yuz berdi. So'rovingiz qabul qilinmadi.")
+                
+                try:
+                    await bot.decline_chat_join_request(
+                        chat_id=target_chat_id,
+                        user_id=user_id
+                    )
+                except:
+                    pass
+                
+                # Xatolik holatida holatlarni tozalash
+                if (user_id, target_chat_id) in user_states.captcha_states:
+                    del user_states.captcha_states[(user_id, target_chat_id)]
+                if user_id in user_states.attempts:
+                    user_states.attempts[user_id] = 0
+                user_states.active_captchas.discard(user_id)
+                
+                for user in data_storage.requested_users.get("users", []):
+                    if user.get("id") == user_id and user.get("chat_id") == target_chat_id:
+                        user["status"] = "error"
+                        user["reject_time"] = datetime.now().isoformat()
+                        break
+                data_storage.save_json(REQUESTED_USERS_FILE, data_storage.requested_users)
+        else:
+            # Noto'g'ri javob
+            user_states.attempts[user_id] += 1
+            attempts = user_states.attempts[user_id]
+            
+            if attempts >= 3:
+                # 3 marta xato
+                try:
+                    await bot.decline_chat_join_request(
+                        chat_id=target_chat_id,
+                        user_id=user_id
+                    )
+                    
+                    await message.answer("❌ 3 marta noto'g'ri javob berdingiz. So'rovingiz rad etildi.")
+                    
+                    # Holatlarni tozalash
+                    if (user_id, target_chat_id) in user_states.captcha_states:
+                        del user_states.captcha_states[(user_id, target_chat_id)]
+                    if user_id in user_states.attempts:
+                        user_states.attempts[user_id] = 0
+                    user_states.active_captchas.discard(user_id)
+                    
+                    # Ma'lumotlarni yangilash
+                    for user in data_storage.requested_users.get("users", []):
+                        if user.get("id") == user_id and user.get("chat_id") == target_chat_id:
+                            user["status"] = "rejected"
+                            user["reject_time"] = datetime.now().isoformat()
+                            break
+                    data_storage.save_json(REQUESTED_USERS_FILE, data_storage.requested_users)
+                    
+                except:
+                    await message.answer("❌ Xatolik yuz berdi. So'rovingiz qabul qilinmadi.")
+            else:
+                # Urinishlar sonini ko'rsatish
+                await message.answer(f"❌ Noto'g'ri javob! Qayta urinib ko'ring ({attempts}/3)\n⏳ Qolgan vaqt: {int(time_left)} soniya")
+    
+    # Agar guruhda bo'lsa
+    elif chat_id in data_storage.groups.get("groups", []):
+        await handle_group_message(message)
+
+async def handle_group_message(message: Message):
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    
+    current_time = time.time()
+    
+    user_states.last_message_time.setdefault(user_id, current_time)
+    user_states.message_counts.setdefault(user_id, 0)
+    
+    time_diff = current_time - user_states.last_message_time[user_id]
+    
+    # Spam tekshirish
+    if time_diff < 2:
+        user_states.message_counts[user_id] += 1
+        
+        if user_states.message_counts[user_id] > 5:
+            try:
+                await message.delete()
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"⚠️ {message.from_user.mention_html()} spam yubormang!",
+                    parse_mode="HTML"
+                )
+                return
+            except:
+                pass
+    
+    user_states.last_message_time[user_id] = current_time
+    
+    if time_diff > 10:
+        user_states.message_counts[user_id] = 0
+    
+    # Forward qilingan xabarlarni tekshirish
+    if is_forwarded_from_other_channel(message):
+        try:
+            await message.delete()
+            
+            warning_count = data_storage.add_warning(
+                user_id, 
+                chat_id, 
+                "Boshqa kanaldan forward qilish"
+            )
+            
+            warning_msg = f"⚠️ {message.from_user.mention_html()} boshqa kanaldan forward qilmang! (Ogohlantirish: {warning_count}/3)"
+            
+            if warning_count >= 3:
+                try:
+                    await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+                    warning_msg = f"🚫 {message.from_user.mention_html()} bloklandi! (3 ta ogohlantirish)"
+                except:
+                    pass
+            
+            await bot.send_message(
+                chat_id=chat_id,
+                text=warning_msg,
+                parse_mode="HTML"
+            )
+            return
+        except:
+            pass
+    
+    # Reklama tekshirish
+    if is_advertisement(message.text or ""):
+        try:
+            await message.delete()
+            
+            warning_count = data_storage.add_warning(
+                user_id, 
+                chat_id, 
+                "Reklama tashlash"
+            )
+            
+            warning_msg = f"⚠️ {message.from_user.mention_html()} reklama tashlamang! (Ogohlantirish: {warning_count}/3)"
+            
+            if warning_count >= 3:
+                try:
+                    await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+                    warning_msg = f"🚫 {message.from_user.mention_html()} bloklandi! (3 ta ogohlantirish)"
+                except:
+                    pass
+            
+            await bot.send_message(
+                chat_id=chat_id,
+                text=warning_msg,
+                parse_mode="HTML"
+            )
+        except:
+            pass
+
+@dp.chat_join_request()
+async def handle_join_request(chat_join: ChatJoinRequest):
+    chat_id = chat_join.chat.id
+    user = chat_join.from_user
+    user_id = user.id
+    
+    # Kanal yoki guruh ro'yxatda bo'lishini tekshirish
+    if chat_id not in data_storage.channels.get("channels", []) and chat_id not in data_storage.groups.get("groups", []):
+        print(f"Chat {chat_id} ro'yxatda emas, CAPTCHA yuborilmaydi")
+        return
+    
+    print(f"CAPTCHA yuborilmoqda: user_id={user_id}, chat_id={chat_id}")
+    
+    data_storage.add_requested_user(user_id, chat_id, user.username or "")
+    
+    captcha_code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    user_states.captcha_states[(user_id, chat_id)] = captcha_code
+    user_states.attempts[user_id] = 0
+    user_states.captcha_start_time[user_id] = time.time()
+    user_states.active_captchas.add(user_id)
+    
+    captcha_image = create_advanced_captcha_image(captcha_code)
+    
+    try:
+        await bot.send_photo(
+            chat_id=user_id,
+            photo=types.BufferedInputFile(captcha_image.getvalue(), filename="captcha.png"),
+            caption=f"🔐 {chat_join.chat.title} ga qo'shilish uchun CAPTCHA ni yeching:\n\nRasmda ko'rsatilgan kodni yozing:\n\n⏳ Vaqt chegarasi: {CAPTCHA_TIME_LIMIT} soniya\n❗ Faqat harflar va raqamlar"
+        )
+        print(f"CAPTCHA yuborildi: user_id={user_id}, code={captcha_code}")
+        
+        asyncio.create_task(check_captcha_timeout(user_id, chat_id))
+        
+    except Exception as e:
+        print(f"CAPTCHA yuborishda xato: {e}")
+        try:
+            await chat_join.decline()
+        except:
+            pass
+
+# Callback query handler'lar oldingi kabi...
+
+@dp.callback_query(F.data == "stats")
+async def show_stats(callback: types.CallbackQuery):
+    if not data_storage.is_admin(callback.from_user.id):
+        await callback.answer("Siz admin emassiz!")
+        return
+    
+    total_requests = len(data_storage.requested_users.get("users", []))
+    approved = len(data_storage.approved_users.get("users", []))
+    pending = len([u for u in data_storage.requested_users.get("users", []) if u.get("status") == "pending"])
+    rejected = len([u for u in data_storage.requested_users.get("users", []) if u.get("status") == "rejected"])
+    timeout = len([u for u in data_storage.requested_users.get("users", []) if u.get("status") == "timeout"])
+    error_count = len([u for u in data_storage.requested_users.get("users", []) if u.get("status") == "error"])
+    spam_attempts = len(data_storage.spamm_users.get("spam_attempts", []))
+    admins_count = len(data_storage.admins.get("admins", []))
+    channels_count = len(data_storage.channels.get("channels", []))
+    groups_count = len(data_storage.groups.get("groups", []))
+    
+    stats_text = f"""
+📊 Bot Statistikasi
+
+📨 Jami so'rovlar: {total_requests}
+✅ Tasdiqlangan: {approved}
+⏳ Kutilayotgan: {pending}
+❌ Rad etilgan: {rejected}
+⏰ Vaqt tugashi: {timeout}
+⚠️ Xatolar: {error_count}
+🚨 Spam urinishlar: {spam_attempts}
+🎯 Faol CAPTCHAlar: {len(user_states.active_captchas)}
+
+👥 Adminlar: {admins_count} ta
+📢 Kanallar: {channels_count} ta
+👥 Gruppalar: {groups_count} ta
+
+📅 Oxirgi yangilanish: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+"""
+    
+    await callback.message.edit_text(stats_text)
+
+# Qolgan callback handler'lar oldingi kabi...
+
+async def main():
+    print("🤖 Bot ishga tushdi...")
+    print(f"👑 Asosiy Admin ID: {ADMIN_ID}")
+    print(f"⏳ CAPTCHA vaqt chegarasi: {CAPTCHA_TIME_LIMIT} soniya")
+    print(f"📊 Qo'shilgan kanallar: {len(data_storage.channels.get('channels', []))} ta")
+    print(f"👥 Qo'shilgan gruppalar: {len(data_storage.groups.get('groups', []))} ta")
+    print(f"💾 Faol CAPTCHA holatlari: {len(user_states.captcha_states)} ta")
+    
+    # Test uchun kanalni avtomatik qo'shish
+    if -1003457942813 not in data_storage.channels.get("channels", []):
+        data_storage.add_channel(-1003457942813)
+        print(f"✅ Kanal avtomatik qo'shildi: -1003457942813")
+    
+    try:
+        await dp.start_polling(bot, skip_updates=True)
+    except Exception as e:
+        print(f"Botda xatolik: {e}")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n👋 Bot to'xtatildi")
+    except Exception as e:
+        print(f"Kutilmagan xatolik: {e}")
